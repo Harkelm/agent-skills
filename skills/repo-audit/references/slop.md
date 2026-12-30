@@ -2,8 +2,8 @@
 
 Use for `repo-audit slop` sweeps. Explicitly invoking the slop playbook
 authorizes spawning the adversarial second-agent defender required in step 3.
-Default to `report` mode first unless the user explicitly asked to delete and
-land.
+Follow the [audit delivery rules](../SKILL.md#delivery) for confirmed cleanup
+and apply the deletion safeguards below.
 
 ## 1. LLM-junk catalog
 
@@ -69,7 +69,9 @@ Never trust first-pass "unused" claims:
 - **Outside-repo/runtime evidence:** Never delete HTTP routes, CLI flags,
   persisted-schema compatibility readers, or error fallbacks without evidence
   from outside the static import graph (live logs, caller inventory, or
-  explicit user confirmation).
+  explicit user confirmation). When a specific candidate lacks external caller
+  proof, park that candidate as a follow-up issue or note and continue landing
+  all confirmed cleanups—never drop the sweep to report-only.
 - **Proportional verification:** Run the full test suite, typecheck, build, and
   live end-to-end smoke checks after deletion. When deleting redundant tests,
   verify via targeted mutation that remaining tests still fail when the

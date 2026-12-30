@@ -1,8 +1,8 @@
 # Quality, correctness, and rabbit-hole playbook
 
 Use for `repo-audit quality` sweeps ("what's wrong with this repo", "look at
-recent work for gaps, wrong assumptions, biases, or rabbit holes"). Default to
-`report` mode unless the user asks to file issues or implement/merge fixes.
+recent work for gaps, wrong assumptions, biases, or rabbit holes"). Follow the
+[audit delivery rules](../SKILL.md#delivery) for each confirmed defect.
 
 ## 1. Parallel audit lenses
 

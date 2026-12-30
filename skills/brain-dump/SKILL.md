@@ -13,8 +13,13 @@ description: >-
 
 # Brain dump
 
-Convert stream-of-consciousness or voice-dictated notes into focused execution
-while preserving every side thought cleanly in your issue tracker or backlog.
+Convert stream-of-consciousness or voice-dictated notes into immediate
+end-to-end execution while preserving every side thought cleanly in your issue
+tracker or backlog.
+
+**Execute by default.** Never stop at a triage list, plan, or option menu
+unless the user explicitly asked only to brainstorm or file issues without
+making changes.
 
 ## 1. Decode dictation cleanly
 
@@ -33,8 +38,10 @@ while preserving every side thought cleanly in your issue tracker or backlog.
 
 Divide the dump into three explicit buckets:
 
-1. **Execute now (1 bounded slice):** The primary concrete task that belongs in
-   the current repository and can finish cleanly end-to-end.
+1. **Execute now (coherent active slice):** The primary concrete task (and any
+   tightly coupled small items in the current repository that belong together)
+   that can finish cleanly end-to-end. Never use slicing as an excuse to leave
+   half of the requested active task unfinished.
 2. **Parked (issue tracker / backlog):** Secondary features, large cross-model
    designs, or tangents belonging to other repositories. File them in the
    configured tracker (GitHub Issues via `gh issue create`, Linear, Jira, or a

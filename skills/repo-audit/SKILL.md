@@ -3,10 +3,10 @@ name: repo-audit
 description: >-
   Operator-invoked repository audit across performance (CPU, RAM, compute, and
   tool-call latency), LLM slop or dead code, and broad quality, correctness, or
-  rabbit-hole risks, with explicit report, issue-filing, land-as-you-go, or
-  hold-at-merge delivery. Use when asked to audit a repo, optimize CPU/RAM or
-  compute, speed up slow tool calls, clean up dead code or slop, or answer
-  "what's wrong with this repo" (or when `/repo-audit` is invoked).
+  rabbit-hole risks. By default, fix findings, open verified PRs, and merge
+  them until the audit is clean. Use when asked to audit a repo, optimize
+  CPU/RAM or compute, speed up slow tool calls, clean up dead code or slop, or
+  answer "what's wrong with this repo" (or when `/repo-audit` is invoked).
 ---
 
 # Repo audit
@@ -16,7 +16,44 @@ installed `SKILL.md` first).
 
 Run as **one coordinator** per repository so discovery across aspects is
 deduplicated before branches or PRs exist. Never self-trigger on ordinary coding
-tasks.
+tasks. Invoking `repo-audit` (or asking to audit, optimize, clean up, or fix
+problems in a repo) authorizes its full multi-agent discovery fan-out,
+adversarial slop defender, independent cross-family review pass, PR filing, and
+merging verified PRs until clean.
+
+## Delivery
+
+**Default to `land` for every audit.** Invoking this skill requests
+implementation and authorizes opening and merging PRs in the audited
+repository. A bare `$repo-audit` or `/repo-audit` covers all three aspects.
+Naming an aspect narrows discovery and keeps the same delivery.
+
+1. Reproduce, rank, and group actionable findings. Fix each group with
+   regression coverage, verify the actual results, and run required reviews.
+2. Open a real PR from an isolated task branch or disposable worktree, resolve
+   CI failures and review findings, merge the verified head, and confirm it on
+   the default branch. Run an independent cross-family review pass for
+   high-risk changes, protected paths, and deletions. Finish one cohesive PR
+   before opening the next so open PR pileups do not form. Never leave verified
+   PRs sitting open unmerged in `land` mode.
+3. Recheck the integrated default branch and repeat until checks pass and no
+   actionable in-scope findings remain. Close with the merged PRs and evidence.
+   If the initial sweep is clean, show proof without creating an empty PR.
+
+Only an explicit user instruction or an active merge hold changes delivery.
+
+| Mode | When to use | Behavior |
+| --- | --- | --- |
+| `report` | Explicit report-only, read-only, or no-edits request | Return ranked findings and evidence without making changes. |
+| `issues` | Explicit request to track findings instead of fixing them | Create deduplicated issues in the repo's issue tracker. If both tracking and repairs are requested, also land the repairs. |
+| `hold` | Explicit instruction to leave PRs open or wait for approval | Prepare verified, non-overlapping PRs, test-merge the combined stack on a disposable integration branch to verify the combined tree, and hold for approval. |
+
+Never switch to report-only because of a dirty checkout, missing remote,
+unavailable PR tooling, or failed checks. Isolate changes from existing edits
+and unpublished work. In a local-only repo, verify and commit on the local
+default branch without creating a remote. If delivery is blocked, finish all
+independent work, preserve verified commits, and identify the exact remaining
+blocker. A report alone does not complete a landing request.
 
 ## Aspects
 
@@ -29,27 +66,15 @@ Load only the reference playbook(s) matching the request:
 | `quality` | "what's wrong with this repo", "gaps", "rabbit holes", "wrong assumptions", "broad audit" | [quality.md](references/quality.md) | `QUALITY AUDIT` |
 | `all` | Full multi-aspect sweep | Load all three | `REPO AUDIT` (or specific lens tag per PR) |
 
-## Delivery modes
-
-Pick the delivery mode from the request and repository state:
-
-| Mode | When to use | Behavior |
-| --- | --- | --- |
-| `report` | Generic audit prompt ("what's wrong...", "audit..."), `slop` discovery, or repos with no remote or active dirty edits unless fixes were requested | Read-only investigation; return ranked findings, evidence, and concrete next actions. Change no code. |
-| `issues` | User asks to file issues or track findings | Create deduplicated issues in the repo's issue tracker (GitHub Issues, Linear, or local tracker) ranked by expected savings/impact and risk. |
-| `land` | User asks to audit and fix/merge/clean up (default for implementation audits unless held) | **Land as you go:** verify and merge one cohesive PR before starting the next so PR pileups never form. Isolate high-risk, protected-path, and deletion PRs behind an independent second-agent review pass. |
-| `hold` | User explicitly asks to open PRs without merging | Keep PRs cohesive and non-overlapping, test-merge the combined stack on a disposable integration branch to verify the combined tree before reporting, and hold for approval. |
-
-When an implementation audit departs from a literal "leave all PRs open" prompt
-(or vice versa), state the delivery mode explicitly in the final report.
-
 ## Pre-flight
 
 1. **Repo and tracker state:** Inspect `git status`, `git remote -v`,
    protected/high-risk paths (`CODEOWNERS`, auth/security/persistence/schema
    paths, or repo review config), open PRs (`gh pr list`), and open issues.
    Inventory any unpushed commits on the default branch and never auto-push
-   unrelated local work.
+   unrelated local work. If an existing pileup of open PRs overlaps the audit,
+   account for or integrate eligible PRs rather than stacking duplicate
+   branches or dropping to report-only.
 2. **Baseline check:** Inspect recent merged optimization/audit PRs so earlier
    fixes are not double-credited from stale logs. Still re-measure whether
    earlier performance wins actually hold under current host load.

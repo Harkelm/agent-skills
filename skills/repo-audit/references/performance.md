@@ -1,5 +1,7 @@
 # Performance playbook (compute + tool-call latency)
 
+Follow the [audit delivery rules](../SKILL.md#delivery) for measured wins.
+
 Use for `repo-audit performance`, `compute`, or `latency` sweeps. Compute
 (CPU, RAM, GPU, output tokens) and tool-call latency overlap in the same check
 scripts, pipelines, and queries; audit them together under one coordinator and
