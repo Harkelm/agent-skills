@@ -4,15 +4,21 @@ from __future__ import annotations
 
 import argparse
 import contextlib
+import fcntl
 import hashlib
 import json
 import math
+import os
 import shutil
 import subprocess
 import sys
+import tempfile
+import xml.etree.ElementTree as ET
+from collections.abc import Callable
+from concurrent.futures import ThreadPoolExecutor
 from datetime import UTC, datetime
 from pathlib import Path
-from typing import Any
+from typing import Any, BinaryIO
 
 import numpy as np
 from PIL import ExifTags, Image, ImageDraw, ImageFilter, ImageFont, ImageOps
@@ -36,17 +42,18 @@ def _sha256(path: Path) -> str:
         return hashlib.file_digest(fh, "sha256").hexdigest()
 
 
-def _run_cmd(cmd: list[str], timeout: int = 30) -> tuple[int, str, str]:
+def _run_cmd(cmd: list[str], timeout: int = 30, *, stdin: BinaryIO | None = None) -> tuple[int, str, str]:
     try:
         proc = subprocess.run(
             cmd,
+            stdin=stdin,
             capture_output=True,
             text=True,
             timeout=timeout,
             check=False,
         )
         return proc.returncode, proc.stdout, proc.stderr
-    except (FileNotFoundError, subprocess.TimeoutExpired) as exc:
+    except (OSError, UnicodeDecodeError, subprocess.TimeoutExpired) as exc:
         return -1, "", str(exc)
 
 
@@ -187,24 +194,43 @@ def _external_metadata(path: Path) -> dict[str, Any]:
     return out
 
 
-def _scan_barcodes(paths: list[Path]) -> list[dict[str, str]]:
+def _scan_barcodes(paths: list[Path]) -> tuple[list[dict[str, str]], str]:
     if not shutil.which("zbarimg"):
-        return []
-    found: list[dict[str, str]] = []
-    seen: set[tuple[str, str]] = set()
+        return [], "unavailable"
+    found = {}
+    completed = 0
     for target in paths:
-        rc, stdout, _ = _run_cmd(["zbarimg", "--quiet", str(target)], timeout=15)
-        if rc == 0 and stdout.strip():
-            for line in stdout.splitlines():
-                if ":" in line:
-                    sym, payload = line.split(":", 1)
-                else:
-                    sym, payload = "UNKNOWN", line
-                key = (sym.strip(), payload.strip())
-                if key not in seen:
-                    seen.add(key)
-                    found.append({"symbology": key[0], "data": key[1], "source": target.name})
-    return found
+        with target.open("rb") as stream:
+            rc, stdout, _ = _run_cmd(["zbarimg", "--quiet", "--xml", "-"], timeout=15, stdin=stream)
+        if rc == 4:
+            completed += 1
+            continue
+        if rc != 0:
+            continue
+        try:
+            symbols = ET.fromstring(stdout).findall(".//{*}symbol")
+        except ET.ParseError:
+            continue
+        decoded = 0
+        for symbol in symbols:
+            kind = symbol.get("type")
+            data = symbol.find("{*}data")
+            if not kind or data is None or data.text is None:
+                continue
+            encoding = data.get("format")
+            payload = "".join(data.text.split()) if encoding == "base64" else data.text
+            item = {"symbology": kind, "data": payload, "source": target.name}
+            if encoding:
+                item["encoding"] = encoding
+            found.setdefault((kind, payload, encoding), item)
+            decoded += 1
+        if decoded and decoded == len(symbols):
+            completed += 1
+    if completed != len(paths):
+        status = "partial" if completed or found else "error"
+    else:
+        status = "detected" if found else "no_match"
+    return list(found.values()), status
 
 
 def _open_as_rgb(source: Path, fallback_png: Path) -> tuple[Image.Image, dict[str, Any], bool]:
@@ -227,22 +253,45 @@ def _open_as_rgb(source: Path, fallback_png: Path) -> tuple[Image.Image, dict[st
 
 
 def _shadow_lift(rgb: Image.Image) -> Image.Image:
-    arr = np.asarray(rgb, dtype=np.float32) / 255.0
-    lum = 0.2126 * arr[:, :, 0] + 0.7152 * arr[:, :, 1] + 0.0722 * arr[:, :, 2]
+    arr = np.array(rgb, dtype=np.float32)
+    arr /= 255.0
+    lum = 0.2126 * arr[:, :, 0]
+    lum += 0.7152 * arr[:, :, 1]
+    lum += 0.0722 * arr[:, :, 2]
+
     blur_radius = max(12, min(rgb.size) // 28)
-    lum_img = Image.fromarray(np.clip(lum * 255.0, 0, 255).astype(np.uint8), mode="L")
-    local = np.asarray(lum_img.filter(ImageFilter.GaussianBlur(radius=blur_radius)), dtype=np.float32) / 255.0
-    gamma_lifted = np.power(np.clip(lum, 0.0, 1.0), 0.55)
-    local_boost = np.clip(lum / (local + 0.18), 0.0, 1.6)
-    local_boost = local_boost / max(float(np.percentile(local_boost, 99.2)), 1e-4)
-    target_lum = np.clip(0.55 * gamma_lifted + 0.45 * np.clip(local_boost, 0.0, 1.0), 0.0, 1.0)
-    lo, hi = float(np.percentile(target_lum, 1.0)), float(np.percentile(target_lum, 99.5))
+    mask = lum * 255.0
+    np.clip(mask, 0, 255, out=mask)
+    blurred = Image.fromarray(mask.astype(np.uint8)).filter(ImageFilter.GaussianBlur(radius=blur_radius))
+    del mask
+    boost = np.array(blurred, dtype=np.float32)
+    boost /= 255.0
+    boost += 0.18
+    np.divide(lum, boost, out=boost)
+    np.clip(boost, 0.0, 1.6, out=boost)
+    boost /= max(float(np.percentile(boost, 99.2)), 1e-4)
+    np.clip(boost, 0.0, 1.0, out=boost)
+    boost *= 0.45
+
+    target = np.clip(lum, 0.0, 1.0)
+    np.power(target, 0.55, out=target)
+    target *= 0.55
+    target += boost
+    del boost
+    np.clip(target, 0.0, 1.0, out=target)
+    lo, hi = float(np.percentile(target, 1.0)), float(np.percentile(target, 99.5))
     if hi - lo > 0.05:
-        target_lum = np.clip((target_lum - lo) / (hi - lo), 0.0, 1.0)
-    gain = target_lum / np.maximum(lum, 0.015)
-    gain = np.clip(gain, 0.25, 4.5)
-    out = np.clip(arr * gain[:, :, None], 0.0, 1.0)
-    return Image.fromarray((out * 255.0).astype(np.uint8), mode="RGB")
+        target -= lo
+        target /= hi - lo
+        np.clip(target, 0.0, 1.0, out=target)
+
+    np.maximum(lum, 0.015, out=lum)
+    target /= lum
+    np.clip(target, 0.25, 4.5, out=target)
+    arr *= target[:, :, None]
+    np.clip(arr, 0.0, 1.0, out=arr)
+    arr *= 255.0
+    return Image.fromarray(arr.astype(np.uint8))
 
 
 def _detail_boost(rgb: Image.Image) -> Image.Image:
@@ -300,7 +349,9 @@ def _make_grid_plate(rgb: Image.Image) -> tuple[Image.Image, int]:
     return merged, step
 
 
-def _generate_tiles(rgb: Image.Image, tile_dir: Path) -> list[dict[str, Any]]:
+def _generate_tiles(
+    rgb: Image.Image, tile_dir: Path, save: Callable[[Image.Image, Path], None],
+) -> list[dict[str, Any]]:
     w, h = rgb.size
     longest = max(w, h)
     if longest < 1200:
@@ -310,8 +361,8 @@ def _generate_tiles(rgb: Image.Image, tile_dir: Path) -> list[dict[str, Any]]:
     tile_dir.mkdir(parents=True, exist_ok=True)
     tile_w = math.ceil(w / (grid_n - (grid_n - 1) * overlap))
     tile_h = math.ceil(h / (grid_n - (grid_n - 1) * overlap))
-    step_x = round((w - tile_w) / max(grid_n - 1, 1)) if grid_n > 1 else 0
-    step_y = round((h - tile_h) / max(grid_n - 1, 1)) if grid_n > 1 else 0
+    step_x = round((w - tile_w) / (grid_n - 1))
+    step_y = round((h - tile_h) / (grid_n - 1))
 
     records: list[dict[str, Any]] = []
     for row in range(grid_n):
@@ -322,7 +373,7 @@ def _generate_tiles(rgb: Image.Image, tile_dir: Path) -> list[dict[str, Any]]:
             y1 = min(h, y0 + tile_h)
             crop = rgb.crop((x0, y0, x1, y1))
             out_path = tile_dir / f"tile_r{row}_c{col}.png"
-            crop.save(out_path)
+            save(crop, out_path)
             records.append(
                 {
                     "row": row,
@@ -401,6 +452,7 @@ def _compact_intake(record: dict[str, Any], intake_path: Path) -> dict[str, Any]
                 "trailing_bytes": im["trailing"].get("trailing_bytes"),
                 "exif_summary": _summarize_exif(im["pillow_metadata"]),
                 "barcodes": im["barcodes"],
+                "barcode_status": im["barcode_status"],
                 "plates": {
                     "clean": im["plates"]["clean"],
                     "grid": im["plates"]["grid"],
@@ -414,119 +466,254 @@ def _compact_intake(record: dict[str, Any], intake_path: Path) -> dict[str, Any]
     }
 
 
-def cmd_intake(args: argparse.Namespace) -> dict[str, Any]:
-    case_dir = (args.cases_dir / args.case_id).resolve()
-    evidence_dir = case_dir / "evidence"
-    plates_dir = case_dir / "output" / "plates"
-    crops_dir = case_dir / "output" / "crops"
-    reports_dir = case_dir / "output" / "reports"
-    refs_dir = case_dir / "output" / "refs"
-    for directory in (evidence_dir, plates_dir, crops_dir, reports_dir, refs_dir):
-        directory.mkdir(parents=True, exist_ok=True)
+def _check_name(name: str) -> str:
+    if not name.strip() or name in {".", ".."} or name != Path(name).name or "\\" in name:
+        raise ValueError(f"Expected one filename, got {name!r}")
+    return name
 
-    images_out: list[dict[str, Any]] = []
-    used_names: set[str] = set()
-    for idx, raw_spec in enumerate(args.images, start=1):
-        alias, src_raw = _parse_image_spec(raw_spec)
-        src_path = src_raw.resolve()
-        if not src_path.is_file():
-            raise FileNotFoundError(f"Image not found: {src_path}")
-        if alias:
-            alias_path = Path(alias)
-            dest_name = alias if alias_path.suffix else f"{alias}{src_path.suffix}"
+
+def _check_path(path: Path) -> Path:
+    if path.is_symlink():
+        raise ValueError(f"Refusing a symlink in a case: {path}")
+    return path
+
+
+def _publish(case: Path, staged: Path) -> None:
+    files = []
+    for source in sorted(staged.rglob("*")):
+        target = _check_path(case / source.relative_to(staged))
+        if source.is_dir():
+            target.mkdir(exist_ok=True)
         else:
-            dest_name = src_path.name
-        if dest_name in used_names:
-            stem_p = Path(dest_name)
-            dest_name = f"{stem_p.stem}_{idx}{stem_p.suffix}"
-        used_names.add(dest_name)
-        evidence_path = evidence_dir / dest_name
-        if src_path != evidence_path:
-            shutil.copy2(src_path, evidence_path)
+            if target.exists() and not target.is_file():
+                raise ValueError(f"Expected a file: {target}")
+            files.append((source, target))
 
-        stem = evidence_path.stem
-        converted_path = plates_dir / f"{stem}_converted.png"
-        rgb, pillow_meta, used_magick = _open_as_rgb(evidence_path, converted_path)
-        if converted_path.is_file() and not used_magick:
-            converted_path.unlink()
+    with contextlib.ExitStack() as rollback:
+        files.sort(key=lambda pair: len(pair[1].parts), reverse=True)
+        for index, (source, target) in enumerate(files):
+            if target.parent == case / "evidence":
+                os.link(source, target)
+                rollback.callback(target.unlink)
+            elif target.exists():
+                backup = staged / f".backup-{index}"
+                os.link(target, backup)
+                source.replace(target)
+                rollback.callback(backup.replace, target)
+            else:
+                source.replace(target)
+                rollback.callback(target.unlink)
+        rollback.pop_all()
 
-        clean_path = plates_dir / f"{stem}_clean.png"
-        grid_path = plates_dir / f"{stem}_grid.png"
-        shadow_path = plates_dir / f"{stem}_shadow_lift.png"
-        detail_path = plates_dir / f"{stem}_detail_boost.png"
 
-        rgb.save(clean_path)
-        grid_img, grid_step = _make_grid_plate(rgb)
-        grid_img.save(grid_path)
-        _shadow_lift(rgb).save(shadow_path)
-        _detail_boost(rgb).save(detail_path)
-        tiles = [] if args.no_tiles else _generate_tiles(rgb, plates_dir / f"{stem}_tiles")
+@contextlib.contextmanager
+def _case_update(args: argparse.Namespace):
+    case = _check_path(args.cases_dir.resolve() / _check_name(args.case_id))
+    if args.command != "finalize":
+        case.mkdir(parents=True, exist_ok=True)
+    fd = os.open(case, os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW)
+    try:
+        fcntl.flock(fd, fcntl.LOCK_EX)
+        output = _check_path(case / "output")
+        if args.command != "finalize":
+            output.mkdir(exist_ok=True)
+        with tempfile.TemporaryDirectory(dir=output) as temp:
+            staged = Path(temp)
+            yield case, staged
+            _publish(case, staged)
+    finally:
+        os.close(fd)
 
-        barcodes = _scan_barcodes([clean_path, detail_path])
-        images_out.append(
-            {
-                "index": idx,
-                "original_source": str(src_path),
-                "evidence_path": str(evidence_path),
-                "sha256": _sha256(evidence_path),
-                "bytes": evidence_path.stat().st_size,
-                "oriented_size": list(rgb.size),
-                "converted_via_magick": used_magick,
-                "trailing": _trailing_bytes(evidence_path),
-                "pillow_metadata": pillow_meta,
-                "external_metadata": _external_metadata(evidence_path),
-                "barcodes": barcodes,
-                "plates": {
-                    "clean": str(clean_path),
-                    "grid": str(grid_path),
-                    "grid_step_px": grid_step,
-                    "shadow_lift": str(shadow_path),
-                    "detail_boost": str(detail_path),
-                    "tiles": tiles,
-                },
-            }
-        )
 
-    intake_record = {
-        "case_id": args.case_id,
-        "created_utc": datetime.now(UTC).isoformat(),
-        "case_dir": str(case_dir),
-        "image_count": len(images_out),
-        "images": images_out,
+def _stage_event(case: Path, staged: Path, entry: dict[str, Any]) -> None:
+    timeline = _check_path(case / "timeline.jsonl")
+    previous = timeline.read_bytes() if timeline.exists() else b""
+    if previous and not previous.endswith(b"\n"):
+        previous += b"\n"
+    (staged / timeline.name).write_bytes(previous + (json.dumps(entry) + "\n").encode())
+
+
+def _image_record(image: dict[str, Any]) -> dict[str, Any]:
+    return {
+        "filename": Path(image["evidence_path"]).name,
+        "sha256": image["sha256"],
+        "bytes": image["bytes"],
+        "size": image["oriented_size"],
     }
-    intake_path = case_dir / "output" / "intake.json"
-    intake_path.write_text(json.dumps(intake_record, indent=2) + "\n")
 
-    case_meta_path = case_dir / "case.json"
-    if not case_meta_path.exists():
-        case_meta = {
-            "case_id": args.case_id,
-            "created_utc": intake_record["created_utc"],
-            "status": "in_progress",
-            "images": [
-                {
-                    "filename": Path(im["evidence_path"]).name,
-                    "sha256": im["sha256"],
-                    "bytes": im["bytes"],
-                    "size": im["oriented_size"],
-                }
-                for im in images_out
-            ],
-        }
-        case_meta_path.write_text(json.dumps(case_meta, indent=2) + "\n")
 
-    timeline_path = case_dir / "timeline.jsonl"
-    if not timeline_path.exists():
-        timeline_path.touch()
+def _load_records(case: Path) -> tuple[dict[str, Any], list[dict[str, Any]]]:
+    path = _check_path(case / "case.json")
+    manifest = _check_path(case / "output" / "intake.json")
+    meta = json.loads(path.read_text()) if path.exists() else {"case_id": case.name, "images": []}
+    if meta["case_id"] != case.name:
+        raise ValueError("Case ID does not match its directory")
+    names = [_check_name(row["filename"]) for row in meta["images"]]
+    if len(names) != len(set(names)):
+        raise ValueError("Duplicate filenames in case record")
+    if not manifest.exists():
+        return meta, []
 
-    return intake_record if args.full_json else _compact_intake(intake_record, intake_path)
+    intake = json.loads(manifest.read_text())
+    images = intake["images"]
+    root = Path(intake["case_dir"])
+    if (intake["case_id"] != case.name or root.name != case.name or not images
+            or intake["image_count"] != len(images) or len(images) != len(names)):
+        raise ValueError("Intake does not match this case")
+    for image, row in zip(images, meta["images"], strict=True):
+        if (Path(image["evidence_path"]) != root / "evidence" / row["filename"]
+                or any(row[key] != value for key, value in _image_record(image).items())):
+            raise ValueError(f"Intake disagrees with case record for {row['filename']}")
+    return meta, images
+
+
+def _check_evidence_set(directory: Path, names: set[str]) -> None:
+    if directory.exists():
+        for path in directory.iterdir():
+            if path.name not in names and path.suffix.lower() in IMAGE_EXTS:
+                raise ValueError(f"Unrecorded evidence: {path.name}")
+
+
+def _verify_original(path: Path, record: dict[str, Any]) -> None:
+    if not path.is_file():
+        raise FileNotFoundError(f"Missing original: {path.name}")
+    if path.stat().st_size != record["bytes"] or _sha256(path) != record["sha256"]:
+        raise ValueError(f"Evidence differs from case record: {path.name}")
+
+
+def _reserve(stem: str, suffix: str, index: int, taken: set[str]) -> str:
+    name = stem + suffix
+    while name in taken:
+        name = f"{stem}_{index}{suffix}"
+        index += 1
+    taken.add(name)
+    return name
+
+
+def _intake_image(
+    index: int, source: Path, original: Path, dest: Path, plates: Path, stem: str, no_tiles: bool,
+) -> dict[str, Any]:
+    converted = plates / f"{stem}_converted.png"
+    rgb, pillow_meta, used_magick = _open_as_rgb(original, converted)
+    clean = plates / f"{stem}_clean.png"
+    grid = plates / f"{stem}_grid.png"
+    shadow = plates / f"{stem}_shadow_lift.png"
+    detail = plates / f"{stem}_detail_boost.png"
+    with ThreadPoolExecutor(max_workers=3) as writers:
+        pending = []
+
+        def save(image: Image.Image, path: Path) -> None:
+            pending.append(writers.submit(image.save, path))
+
+        save(rgb.copy(), clean)
+        grid_img, grid_step = _make_grid_plate(rgb)
+        save(grid_img, grid)
+        save(_shadow_lift(rgb), shadow)
+        save(_detail_boost(rgb), detail)
+        tiles = [] if no_tiles else _generate_tiles(rgb, plates / f"{stem}_tiles", save)
+        for write in pending:
+            write.result()
+
+    published = dest.parent.parent / "output" / "plates"
+    for tile in tiles:
+        tile["path"] = str(published / Path(tile["path"]).relative_to(plates))
+    external = _external_metadata(original)
+    if "exiv2_structure" in external:
+        external["exiv2_structure"] = [line.replace(str(original), str(dest)) for line in external["exiv2_structure"]]
+    if "format" in external.get("ffprobe", {}):
+        external["ffprobe"]["format"]["filename"] = str(dest)
+    barcodes, barcode_status = _scan_barcodes([clean, detail])
+    return {
+        "index": index,
+        "original_source": str(source),
+        "evidence_path": str(dest),
+        "sha256": _sha256(original),
+        "bytes": original.stat().st_size,
+        "oriented_size": list(rgb.size),
+        "converted_via_magick": used_magick,
+        "trailing": _trailing_bytes(original),
+        "pillow_metadata": pillow_meta,
+        "external_metadata": external,
+        "barcodes": barcodes,
+        "barcode_status": barcode_status,
+        "plates": {
+            "clean": str(published / clean.name),
+            "grid": str(published / grid.name),
+            "grid_step_px": grid_step,
+            "shadow_lift": str(published / shadow.name),
+            "detail_boost": str(published / detail.name),
+            "tiles": tiles,
+        },
+    }
+
+
+def cmd_intake(args: argparse.Namespace) -> dict[str, Any]:
+    sources = {}
+    taken = set()
+    for index, spec in enumerate(args.images, start=1):
+        alias, raw = _parse_image_spec(spec)
+        src = raw.resolve()
+        if not src.is_file():
+            raise FileNotFoundError(f"Image not found: {src}")
+        name = Path(_check_name(alias if alias is not None else src.name))
+        sources[_reserve(name.stem, name.suffix or src.suffix, index, taken)] = src
+
+    with _case_update(args) as (case, staged):
+        meta, previous = _load_records(case)
+        rows = {row["filename"]: row for row in meta["images"]}
+        prior_sources = {Path(im["evidence_path"]).name: Path(im["original_source"]) for im in previous}
+        names = list(dict.fromkeys([*rows, *sources]))
+        evidence = _check_path(case / "evidence")
+        _check_evidence_set(evidence, set(names))
+        (staged / "evidence").mkdir()
+        for folder in ("plates", "crops", "reports", "refs"):
+            (staged / "output" / folder).mkdir(parents=True)
+        images = []
+        stems = set()
+        for index, name in enumerate(names, start=1):
+            dest = _check_path(evidence / name)
+            src = sources.get(name, dest)
+            original = dest
+            if not dest.exists():
+                original = staged / "evidence" / name
+                shutil.copy2(src, original)
+            elif src != dest and _sha256(src) != _sha256(dest):
+                raise ValueError(f"Refusing to replace existing evidence: {name}")
+            if name in rows:
+                _verify_original(original, rows[name])
+            stem = _reserve(dest.stem, "", index, stems)
+            images.append(_intake_image(index, prior_sources.get(name, src), original, dest,
+                                        staged / "output" / "plates", stem, args.no_tiles))
+
+        now = datetime.now(UTC).isoformat()
+        intake = {"case_id": case.name, "created_utc": now, "case_dir": str(case),
+                  "image_count": len(images), "images": images}
+        (staged / "output" / "intake.json").write_text(json.dumps(intake, indent=2) + "\n")
+        if len(names) != len(rows):
+            if meta.get("status", "in_progress") != "in_progress":
+                _stage_event(case, staged, {
+                    "timestamp_utc": now, "phase": "reopened", "summary": "Added evidence",
+                    "status": meta["status"], "verdict": meta.pop("verdict", None),
+                    "confidence": meta.pop("confidence", None),
+                })
+                meta["updated_utc"] = now
+            meta.setdefault("created_utc", now)
+            meta["status"] = "in_progress"
+            meta["images"] = [_image_record(im) for im in images]
+            (staged / "case.json").write_text(json.dumps(meta, indent=2) + "\n")
+        if not _check_path(case / "timeline.jsonl").exists():
+            (staged / "timeline.jsonl").touch()
+        return intake if args.full_json else _compact_intake(intake, case / "output" / "intake.json")
 
 
 def _parse_box(raw: str) -> tuple[int, int, int, int]:
     parts = [p.strip() for p in raw.split(",")]
     if len(parts) != 4:
         raise ValueError("--box must be X,Y,W,H")
-    x, y, w, h = (round(float(p)) for p in parts)
+    values = [float(p) for p in parts]
+    if not all(map(math.isfinite, values)):
+        raise ValueError("Crop coordinates must be finite")
+    x, y, w, h = map(round, values)
     if w <= 0 or h <= 0:
         raise ValueError("Crop width and height must be positive")
     return x, y, w, h
@@ -538,10 +725,14 @@ def cmd_crop(args: argparse.Namespace) -> dict[str, Any]:
         rgb = ImageOps.exif_transpose(img).convert("RGB")
     img_w, img_h = rgb.size
     x, y, w, h = _parse_box(args.box)
-    x0 = max(0, min(img_w - 1, x))
-    y0 = max(0, min(img_h - 1, y))
-    x1 = max(x0 + 1, min(img_w, x + w))
-    y1 = max(y0 + 1, min(img_h, y + h))
+    x0, y0 = max(0, x), max(0, y)
+    x1, y1 = min(img_w, x + w), min(img_h, y + h)
+    if x1 <= x0 or y1 <= y0:
+        raise ValueError("Crop does not intersect the image")
+    if not math.isfinite(args.rotate):
+        raise ValueError("Rotation must be finite")
+    if args.scale is not None and (not math.isfinite(args.scale) or args.scale <= 0):
+        raise ValueError("Scale must be finite and positive")
     roi = rgb.crop((x0, y0, x1, y1))
 
     if args.rotate:
@@ -621,10 +812,13 @@ def _parse_segment(raw: str) -> tuple[str, float, float, float, float]:
     if ":" not in raw:
         raise ValueError(f"Segment must be 'name:x1,y1,x2,y2', got {raw!r}")
     name, coords = raw.split(":", 1)
+    name = name.strip()
+    if not name or "/" in name:
+        raise ValueError("Segment names must be nonempty and cannot contain '/'")
     parts = [float(p.strip()) for p in coords.split(",")]
-    if len(parts) != 4:
-        raise ValueError(f"Segment coordinates must have 4 numbers, got {raw!r}")
-    return name.strip(), parts[0], parts[1], parts[2], parts[3]
+    if len(parts) != 4 or not all(map(math.isfinite, parts)):
+        raise ValueError(f"Segment coordinates must have 4 finite numbers, got {raw!r}")
+    return name, parts[0], parts[1], parts[2], parts[3]
 
 
 def cmd_measure(args: argparse.Namespace) -> dict[str, Any]:
@@ -633,10 +827,18 @@ def cmd_measure(args: argparse.Namespace) -> dict[str, Any]:
         rgb = ImageOps.exif_transpose(img).convert("RGB")
 
     segments: list[dict[str, Any]] = []
+    names = set()
     for raw in args.segment:
         name, x1, y1, x2, y2 = _parse_segment(raw)
+        if name in names:
+            raise ValueError(f"Duplicate segment: {name}")
+        names.add(name)
+        if not all(0 <= x <= rgb.width and 0 <= y <= rgb.height for x, y in ((x1, y1), (x2, y2))):
+            raise ValueError(f"Segment outside the image: {name}")
         dx, dy = x2 - x1, y2 - y1
-        length = math.hypot(dx, dy)
+        length = round(math.hypot(dx, dy), 3)
+        if length == 0:
+            raise ValueError(f"Segment has zero length: {name}")
         angle_cw = math.degrees(math.atan2(dy, dx))
         segments.append(
             {
@@ -645,7 +847,7 @@ def cmd_measure(args: argparse.Namespace) -> dict[str, Any]:
                 "p2": [round(x2, 2), round(y2, 2)],
                 "dx": round(dx, 2),
                 "dy": round(dy, 2),
-                "length_px": round(length, 3),
+                "length_px": length,
                 "angle_cw_deg": round(angle_cw, 2),
             }
         )
@@ -653,7 +855,7 @@ def cmd_measure(args: argparse.Namespace) -> dict[str, Any]:
     ratios: dict[str, float] = {}
     for i, seg_a in enumerate(segments):
         for j, seg_b in enumerate(segments):
-            if i == j or seg_b["length_px"] <= 0:
+            if i == j:
                 continue
             ratios[f"{seg_a['name']}/{seg_b['name']}"] = round(seg_a["length_px"] / seg_b["length_px"], 4)
 
@@ -734,9 +936,6 @@ def cmd_compare(args: argparse.Namespace) -> dict[str, Any]:
 
 
 def cmd_log(args: argparse.Namespace) -> dict[str, Any]:
-    case_dir = (args.cases_dir / args.case_id).resolve()
-    case_dir.mkdir(parents=True, exist_ok=True)
-    timeline_path = case_dir / "timeline.jsonl"
     confidence = json.loads(args.confidence_json) if args.confidence_json else None
     entry: dict[str, Any] = {
         "timestamp_utc": datetime.now(UTC).isoformat(),
@@ -751,68 +950,51 @@ def cmd_log(args: argparse.Namespace) -> dict[str, Any]:
         entry["pivot"] = True
     if args.evidence:
         entry["evidence"] = args.evidence
-    with timeline_path.open("a", encoding="utf-8") as fh:
-        fh.write(json.dumps(entry) + "\n")
-    return {"timeline": str(timeline_path), "entry": entry}
+    with _case_update(args) as (case, staged):
+        _stage_event(case, staged, entry)
+    return {"timeline": str(case / "timeline.jsonl"), "entry": entry}
 
 
 def cmd_finalize(args: argparse.Namespace) -> dict[str, Any]:
-    case_dir = (args.cases_dir / args.case_id).resolve()
-    intake_path = case_dir / "output" / "intake.json"
-    if not intake_path.is_file():
-        raise FileNotFoundError(f"Missing intake.json: {intake_path}")
-    intake = json.loads(intake_path.read_text(encoding="utf-8"))
-    case_path = case_dir / "case.json"
-    case = json.loads(case_path.read_text(encoding="utf-8")) if case_path.is_file() else {"case_id": args.case_id}
-
     verdict = json.loads(args.verdict_json)
     confidence = json.loads(args.confidence_json)
-    now = datetime.now(UTC).isoformat()
+    with _case_update(args) as (case, staged):
+        meta, images = _load_records(case)
+        if not images:
+            raise FileNotFoundError(f"Missing intake.json for {case.name}")
+        evidence = _check_path(case / "evidence")
+        _check_evidence_set(evidence, {row["filename"] for row in meta["images"]})
+        verified_images = []
+        for image in images:
+            record = _image_record(image)
+            _verify_original(_check_path(evidence / record["filename"]), record)
+            record["trailing_bytes"] = image["trailing"].get("trailing_bytes")
+            count = len(image.get("barcodes", []))
+            record["barcode_status"] = image.get("barcode_status", "unknown")
+            record["barcodes"] = count if count or record["barcode_status"] == "no_match" else None
+            verified_images.append(record)
 
-    verified_images = [
-        {
-            "filename": Path(im["evidence_path"]).name,
-            "sha256": im["sha256"],
-            "bytes": im["bytes"],
-            "size": im["oriented_size"],
-            "trailing_bytes": im["trailing"].get("trailing_bytes"),
-            "barcodes": len(im.get("barcodes", [])),
-        }
-        for im in intake["images"]
-    ]
-
-    case["status"] = args.status
-    case["updated_utc"] = now
-    case["verdict"] = verdict
-    case["confidence"] = confidence
-    case["images"] = verified_images
-    case_path.write_text(json.dumps(case, indent=2) + "\n", encoding="utf-8")
-
-    hypothesis = args.hypothesis
-    if not hypothesis and isinstance(verdict, dict):
-        parts = [str(verdict[k]) for k in ("make", "model", "sku") if verdict.get(k)]
-        hypothesis = " ".join(parts) if parts else None
-
-    timeline_path = case_dir / "timeline.jsonl"
-    entry: dict[str, Any] = {
-        "timestamp_utc": now,
-        "phase": "final",
-        "summary": args.summary,
-        "confidence": confidence,
-    }
-    if hypothesis:
-        entry["hypothesis"] = hypothesis
-    with timeline_path.open("a", encoding="utf-8") as fh:
-        fh.write(json.dumps(entry) + "\n")
+        now = datetime.now(UTC).isoformat()
+        meta.update(status=args.status, updated_utc=now, verdict=verdict,
+                    confidence=confidence, images=verified_images)
+        (staged / "case.json").write_text(json.dumps(meta, indent=2) + "\n")
+        hypothesis = args.hypothesis
+        if not hypothesis and isinstance(verdict, dict):
+            hypothesis = " ".join(str(verdict[k]) for k in ("make", "model", "sku") if verdict.get(k))
+        entry = {"timestamp_utc": now, "phase": "final", "summary": args.summary, "confidence": confidence}
+        if hypothesis:
+            entry["hypothesis"] = hypothesis
+        _stage_event(case, staged, entry)
 
     md_lines = [
         f"- `{im['filename']}`: `{im['size'][0]}x{im['size'][1]}`, `{im['bytes']:,}` bytes, "
-        f"SHA-256 `{im['sha256']}`, trailing bytes `{im['trailing_bytes']}`, barcodes `{im['barcodes']}`."
+        f"SHA-256 `{im['sha256']}`, trailing bytes `{im['trailing_bytes']}`, "
+        f"barcodes `{im['barcodes'] if im['barcodes'] is not None else 'unknown'}` ({im['barcode_status']})."
         for im in verified_images
     ]
     return {
-        "case_json": str(case_path),
-        "timeline": str(timeline_path),
+        "case_json": str(case / "case.json"),
+        "timeline": str(case / "timeline.jsonl"),
         "status": args.status,
         "images": verified_images,
         "evidence_markdown": "\n".join(md_lines),
