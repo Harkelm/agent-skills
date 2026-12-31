@@ -6,6 +6,7 @@ import argparse
 import contextlib
 import fcntl
 import hashlib
+import io
 import json
 import math
 import os
@@ -20,20 +21,26 @@ from datetime import UTC, datetime
 from pathlib import Path
 from typing import Any, BinaryIO
 
-import numpy as np
-from PIL import ExifTags, Image, ImageDraw, ImageFilter, ImageFont, ImageOps
+from PIL import (
+    ExifTags,
+    Image,
+    ImageCms,
+    ImageDraw,
+    ImageFilter,
+    ImageFont,
+    ImageOps,
+    ImageStat,
+    UnidentifiedImageError,
+)
 
 IMAGE_EXTS = {".jpg", ".jpeg", ".png", ".webp", ".tif", ".tiff", ".bmp", ".gif", ".heic", ".heif", ".avif"}
 BOILERPLATE_EXIF = {"Orientation", "XResolution", "YResolution", "ResolutionUnit", "ExifOffset", "ExifImageWidth", "ExifImageHeight"}
 
 
 def _default_cases_dir() -> Path:
-    cwd_cases = Path.cwd() / "cases"
-    if cwd_cases.is_dir():
-        return cwd_cases
-    repo_cases = Path(__file__).resolve().parent.parent / "cases"
-    if repo_cases.is_dir():
-        return repo_cases
+    for root in (Path.cwd(), Path(__file__).resolve().parent.parent):
+        if (root / "tools" / "forensics.py").is_file() and (root / "cases").is_dir():
+            return root / "cases"
     return Path("/tmp/identify-this")
 
 
@@ -49,11 +56,12 @@ def _run_cmd(cmd: list[str], timeout: int = 30, *, stdin: BinaryIO | None = None
             stdin=stdin,
             capture_output=True,
             text=True,
+            errors="backslashreplace",
             timeout=timeout,
             check=False,
         )
         return proc.returncode, proc.stdout, proc.stderr
-    except (OSError, UnicodeDecodeError, subprocess.TimeoutExpired) as exc:
+    except (OSError, subprocess.TimeoutExpired) as exc:
         return -1, "", str(exc)
 
 
@@ -70,10 +78,7 @@ def _load_font(size: int) -> ImageFont.ImageFont | ImageFont.FreeTypeFont:
                 return ImageFont.truetype(font_path, size=size)
             except OSError:
                 pass
-    try:
-        return ImageFont.load_default(size=size)
-    except TypeError:
-        return ImageFont.load_default()
+    return ImageFont.load_default(size=size)
 
 
 def _trailing_bytes(path: Path) -> dict[str, Any]:
@@ -108,7 +113,9 @@ def _trailing_bytes(path: Path) -> dict[str, Any]:
                             "eoi_offset": idx,
                             "trailing_bytes": size - (idx + 2),
                         }
-                    if nxt == 0x00 or 0xD0 <= nxt <= 0xD7 or nxt == 0x01 or nxt == 0xFF:
+                    if nxt == 0xFF:
+                        scan_pos = idx + 1
+                    elif nxt == 0x00 or 0xD0 <= nxt <= 0xD7 or nxt == 0x01:
                         scan_pos = idx + 2
                     elif idx + 4 <= size:
                         seg_l = int.from_bytes(data[idx + 2 : idx + 4], "big")
@@ -131,16 +138,17 @@ def _trailing_bytes(path: Path) -> dict[str, Any]:
 def _json_safe(value: Any) -> Any:
     if isinstance(value, bytes):
         return f"<bytes len={len(value)}>"
-    if isinstance(value, (int, float, str, bool)) or value is None:
+    if isinstance(value, (int, str, bool)) or value is None:
         return value
     if isinstance(value, dict):
         return {str(k): _json_safe(v) for k, v in value.items()}
     if isinstance(value, (list, tuple)):
         return [_json_safe(v) for v in value]
     try:
-        return float(value)
+        number = float(value)
     except (TypeError, ValueError):
         return str(value)
+    return number if math.isfinite(number) else None
 
 
 def _pillow_metadata(image: Image.Image) -> dict[str, Any]:
@@ -156,7 +164,7 @@ def _pillow_metadata(image: Image.Image) -> dict[str, Any]:
         gps_ifd = {ExifTags.GPSTAGS.get(k, str(k)): _json_safe(v) for k, v in raw_gps.items()}
     text_chunks = {}
     if hasattr(image, "text") and isinstance(image.text, dict):
-        text_chunks = {str(k): str(v)[:500] for k, v in image.text.items()}
+        text_chunks = {str(k): str(v) for k, v in image.text.items()}
     applist = [[tag, len(payload)] for tag, payload in getattr(image, "applist", [])]
     return {
         "format": image.format,
@@ -177,11 +185,10 @@ def _external_metadata(path: Path) -> dict[str, Any]:
     if shutil.which("exiv2"):
         rc, stdout, _ = _run_cmd(["exiv2", "-pa", str(path)])
         if rc == 0 and stdout.strip():
-            lines = [line.strip() for line in stdout.splitlines() if line.strip()]
-            out["exiv2_tags"] = lines[:120]
+            out["exiv2_tags"] = [line.strip() for line in stdout.splitlines() if line.strip()]
         rc_s, stdout_s, _ = _run_cmd(["exiv2", "-pS", str(path)])
         if rc_s == 0 and stdout_s.strip():
-            out["exiv2_structure"] = [line.rstrip() for line in stdout_s.splitlines() if line.strip()][:60]
+            out["exiv2_structure"] = [line.rstrip() for line in stdout_s.splitlines() if line.strip()]
     if shutil.which("ffprobe") and path.suffix.lower() in {".heic", ".heif", ".avif", ".webp"}:
         rc, stdout, _ = _run_cmd(
             ["ffprobe", "-v", "quiet", "-print_format", "json", "-show_format", "-show_streams", str(path)]
@@ -233,26 +240,56 @@ def _scan_barcodes(paths: list[Path]) -> tuple[list[dict[str, str]], str]:
     return list(found.values()), status
 
 
-def _open_as_rgb(source: Path, fallback_png: Path) -> tuple[Image.Image, dict[str, Any], bool]:
+def _flatten(image: Image.Image) -> Image.Image:
+    if not image.has_transparency_data:
+        return image.convert("RGB")
+    rgba = image.convert("RGBA")
+    rgb, alpha = rgba.convert("RGB"), rgba.getchannel("A")
+    light_subject = ImageStat.Stat(rgb.convert("L"), alpha).mean[0] >= 160
+    rgb.paste((32, 32, 32) if light_subject else (255, 255, 255), mask=ImageOps.invert(alpha))
+    return rgb
+
+
+def _to_srgb(image: Image.Image) -> Image.Image:
+    profile = image.info.get("icc_profile")
+    if not profile:
+        return image
+    if image.mode == "P":
+        image = image.convert("RGBA")
+    color = image.convert({"L": "L", "LA": "L", "CMYK": "CMYK"}.get(image.mode, "RGB"))
+    try:
+        converted = ImageCms.profileToProfile(
+            color, io.BytesIO(profile), ImageCms.createProfile("sRGB"), outputMode="RGB"
+        )
+    except ImageCms.PyCMSError:
+        return image
+    if image.has_transparency_data:
+        converted.putalpha(image.convert("RGBA").getchannel("A"))
+    return converted
+
+
+def _open_as_rgb(source: Path, fallback_png: Path) -> tuple[Image.Image, dict[str, Any], bool, str | None]:
+    meta = None
     try:
         with Image.open(source) as img:
             meta = _pillow_metadata(img)
-            oriented = ImageOps.exif_transpose(img)
-            rgb = oriented.convert("RGB")
-            return rgb, meta, False
-    except OSError:
+            return _flatten(ImageOps.exif_transpose(img)), meta, False, None
+    except OSError as exc:
         if not shutil.which("magick"):
             raise
+        warning = None if isinstance(exc, UnidentifiedImageError) else str(exc)
         rc, _, stderr = _run_cmd(["magick", str(source), "-auto-orient", str(fallback_png)], timeout=45)
         if rc != 0 or not fallback_png.is_file():
             raise RuntimeError(f"magick failed to convert {source}: {stderr.strip()}") from None
         with Image.open(fallback_png) as img:
-            meta = _pillow_metadata(img)
-            rgb = img.convert("RGB")
-            return rgb, meta, True
+            converted = _flatten(img), meta or _pillow_metadata(img), True, warning
+        fallback_png.unlink()
+        return converted
 
 
 def _shadow_lift(rgb: Image.Image) -> Image.Image:
+    import numpy as np
+
     arr = np.array(rgb, dtype=np.float32)
     arr /= 255.0
     lum = 0.2126 * arr[:, :, 0]
@@ -449,6 +486,7 @@ def _compact_intake(record: dict[str, Any], intake_path: Path) -> dict[str, Any]
                 "sha256": im["sha256"],
                 "bytes": im["bytes"],
                 "oriented_size": im["oriented_size"],
+                "decode_warning": im["decode_warning"],
                 "trailing_bytes": im["trailing"].get("trailing_bytes"),
                 "exif_summary": _summarize_exif(im["pillow_metadata"]),
                 "barcodes": im["barcodes"],
@@ -509,7 +547,7 @@ def _publish(case: Path, staged: Path) -> None:
 @contextlib.contextmanager
 def _case_update(args: argparse.Namespace):
     case = _check_path(args.cases_dir.resolve() / _check_name(args.case_id))
-    if args.command != "finalize":
+    if args.command == "intake":
         case.mkdir(parents=True, exist_ok=True)
     fd = os.open(case, os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW)
     try:
@@ -540,6 +578,15 @@ def _image_record(image: dict[str, Any]) -> dict[str, Any]:
         "bytes": image["bytes"],
         "size": image["oriented_size"],
     }
+
+
+def _evidence_line(im: dict[str, Any]) -> str:
+    warning = f" Decode warning: `{im['decode_warning']}`." if im.get("decode_warning") else ""
+    return (
+        f"- `{im['filename']}`: `{im['size'][0]}x{im['size'][1]}`, `{im['bytes']:,}` bytes, "
+        f"SHA-256 `{im['sha256']}`, trailing bytes `{im['trailing_bytes']}`, "
+        f"barcodes `{im['barcodes'] if im['barcodes'] is not None else 'unknown'}` ({im['barcode_status']}).{warning}"
+    )
 
 
 def _load_records(case: Path) -> tuple[dict[str, Any], list[dict[str, Any]]]:
@@ -594,7 +641,7 @@ def _intake_image(
     index: int, source: Path, original: Path, dest: Path, plates: Path, stem: str, no_tiles: bool,
 ) -> dict[str, Any]:
     converted = plates / f"{stem}_converted.png"
-    rgb, pillow_meta, used_magick = _open_as_rgb(original, converted)
+    rgb, pillow_meta, used_magick, decode_warning = _open_as_rgb(original, converted)
     clean = plates / f"{stem}_clean.png"
     grid = plates / f"{stem}_grid.png"
     shadow = plates / f"{stem}_shadow_lift.png"
@@ -623,6 +670,8 @@ def _intake_image(
     if "format" in external.get("ffprobe", {}):
         external["ffprobe"]["format"]["filename"] = str(dest)
     barcodes, barcode_status = _scan_barcodes([clean, detail])
+    if decode_warning and barcode_status == "no_match":
+        barcode_status = "partial"
     return {
         "index": index,
         "original_source": str(source),
@@ -631,6 +680,7 @@ def _intake_image(
         "bytes": original.stat().st_size,
         "oriented_size": list(rgb.size),
         "converted_via_magick": used_magick,
+        "decode_warning": decode_warning,
         "trailing": _trailing_bytes(original),
         "pillow_metadata": pillow_meta,
         "external_metadata": external,
@@ -722,7 +772,7 @@ def _parse_box(raw: str) -> tuple[int, int, int, int]:
 def cmd_crop(args: argparse.Namespace) -> dict[str, Any]:
     src = args.image.resolve()
     with Image.open(src) as img:
-        rgb = ImageOps.exif_transpose(img).convert("RGB")
+        rgb = _flatten(ImageOps.exif_transpose(img))
     img_w, img_h = rgb.size
     x, y, w, h = _parse_box(args.box)
     x0, y0 = max(0, x), max(0, y)
@@ -824,7 +874,7 @@ def _parse_segment(raw: str) -> tuple[str, float, float, float, float]:
 def cmd_measure(args: argparse.Namespace) -> dict[str, Any]:
     src = args.image.resolve()
     with Image.open(src) as img:
-        rgb = ImageOps.exif_transpose(img).convert("RGB")
+        rgb = _flatten(ImageOps.exif_transpose(img))
 
     segments: list[dict[str, Any]] = []
     names = set()
@@ -913,7 +963,7 @@ def cmd_compare(args: argparse.Namespace) -> dict[str, Any]:
         if not path.is_file():
             raise FileNotFoundError(f"Panel image not found: {path}")
         with Image.open(path) as img:
-            panels.append((label.strip(), ImageOps.exif_transpose(img).convert("RGB")))
+            panels.append((label.strip(), _flatten(_to_srgb(ImageOps.exif_transpose(img)))))
         sources.append(str(path))
     if len(panels) < 2:
         raise ValueError("compare requires at least 2 --panel arguments")
@@ -972,6 +1022,8 @@ def cmd_finalize(args: argparse.Namespace) -> dict[str, Any]:
             count = len(image.get("barcodes", []))
             record["barcode_status"] = image.get("barcode_status", "unknown")
             record["barcodes"] = count if count or record["barcode_status"] == "no_match" else None
+            if image.get("decode_warning"):
+                record["decode_warning"] = image["decode_warning"]
             verified_images.append(record)
 
         now = datetime.now(UTC).isoformat()
@@ -985,19 +1037,12 @@ def cmd_finalize(args: argparse.Namespace) -> dict[str, Any]:
         if hypothesis:
             entry["hypothesis"] = hypothesis
         _stage_event(case, staged, entry)
-
-    md_lines = [
-        f"- `{im['filename']}`: `{im['size'][0]}x{im['size'][1]}`, `{im['bytes']:,}` bytes, "
-        f"SHA-256 `{im['sha256']}`, trailing bytes `{im['trailing_bytes']}`, "
-        f"barcodes `{im['barcodes'] if im['barcodes'] is not None else 'unknown'}` ({im['barcode_status']})."
-        for im in verified_images
-    ]
     return {
         "case_json": str(case / "case.json"),
         "timeline": str(case / "timeline.jsonl"),
         "status": args.status,
         "images": verified_images,
-        "evidence_markdown": "\n".join(md_lines),
+        "evidence_markdown": "\n".join(map(_evidence_line, verified_images)),
     }
 
 
