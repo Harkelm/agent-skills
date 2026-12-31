@@ -18,7 +18,7 @@ installed `SKILL.md` first).
 ## Toolkit command resolution
 
 Use the bundled forensic CLI (`scripts/forensics.py`, requires Python 3 with
-`pillow` and `numpy`; optional `exiftool`, `zbarimg`, and ImageMagick `magick`
+`pillow` and `numpy`; optional `exiv2`, `zbarimg`, and ImageMagick `magick`
 extend metadata, barcode, and HEIC/AVIF support):
 
 - If `pillow` and `numpy` are installed in your Python environment:

@@ -9,7 +9,7 @@ Each skill lives under `skills/<name>/SKILL.md` with its own references and comp
 | Skill | What it does | Dependencies |
 | --- | --- | --- |
 | [`repo-audit`](skills/repo-audit/SKILL.md) | Structured repository audit across performance (compute + tool-call latency), LLM slop / dead code with decoy-tested adversarial defense, and correctness/quality. | Optional: Python 3 stdlib (`scripts/session_profiler.py`) |
-| [`identify-this`](skills/identify-this/SKILL.md) | Forensic multi-agent visual identification from photos using unanchored first impressions, deterministic crops/measurements, blind cross-family lanes, and adversarial falsification. | Python 3 + `pillow`, `numpy` (optional: `exiftool`, `zbarimg`, ImageMagick) |
+| [`identify-this`](skills/identify-this/SKILL.md) | Forensic multi-agent visual identification from photos using unanchored first impressions, deterministic crops/measurements, blind cross-family lanes, and adversarial falsification. | Python 3 + `pillow`, `numpy` (optional: `exiv2`, `zbarimg`, ImageMagick) |
 | [`brain-dump`](skills/brain-dump/SKILL.md) | Turn messy or voice-dictated multi-topic prompts into one bounded executable slice, parked backlog items, and explicit locked assumptions. | None |
 | [`visual-brief`](skills/visual-brief/SKILL.md) | Turn dense benchmarks, audit rankings, or architecture walkthroughs into compact responsive HTML visual cards from structured JSON. | Python 3 stdlib (`scripts/visual_card.py`) |
 
